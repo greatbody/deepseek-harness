@@ -1,0 +1,61 @@
+name: Sync upstream and build Intel installers
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional official DSH tag to build, including historical tags
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync-and-intel-builds
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/greatbody-automation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: upstream-sync
+    outputs:
+      has_builds: ${{ steps.sync.outputs.has_builds }}
+      matrix: ${{ steps.sync.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Synchronize refs and find pending installers
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIRROR_SSH_KEY: ${{ secrets.UPSTREAM_MIRROR_SSH_KEY }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          key_dir="$(mktemp -d)"
+          trap 'rm -rf "$key_dir"' EXIT
+          umask 077
+          printf '%s\n' "${MIRROR_SSH_KEY:?Missing upstream mirror deploy key}" > "$key_dir/key"
+          unset MIRROR_SSH_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$key_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key_dir/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$key_dir/known_hosts"
+          python3 .github/scripts/sync-upstream.py
+
+  installers:
+    needs: sync
+    if: needs.sync.outputs.has_builds == 'true'
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.sync.outputs.matrix) }}
+    uses: ./.github/workflows/build-desktop-macos-intel.yml
+    with:
+      tag: ${{ matrix.tag }}
+      commit: ${{ matrix.commit }}
+      asset: ${{ matrix.asset }}

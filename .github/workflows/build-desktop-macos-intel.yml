@@ -1,0 +1,101 @@
+name: Build Desktop macOS Intel
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+      asset:
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      DSH_TELEMETRY_DISABLED: '1'
+      TAG: ${{ inputs.tag }}
+      ASSET: ${{ inputs.asset }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v5.0.0
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version-file: package.json
+          cache: pnpm
+      - name: Verify Intel build host and product version
+        run: |
+          node -e "require('node:assert/strict').equal(process.platform + '-' + process.arch, 'darwin-x64')"
+          test "$(node -p "require('./apps/desktop/package.json').version")" = "${TAG#dsh-v}"
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Intel DMG
+        run: pnpm run package:desktop:mac:x64:unsigned
+      - name: Verify app architecture and stage installer
+        run: |
+          output=apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts
+          executable="$output/mac/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness"
+          test "$(lipo -archs "$executable")" = x86_64
+          dmg="$output/deepseek-harness-${TAG#dsh-v}-mac-x64-unsigned.dmg"
+          test -s "$dmg"
+          cp "$dmg" "$RUNNER_TEMP/$ASSET"
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ inputs.asset }}
+          path: ${{ runner.temp }}/${{ inputs.asset }}
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: ${{ inputs.asset }}
+      - name: Publish Intel DMG under the official tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+          ASSET: ${{ inputs.asset }}
+        run: |
+          test -s "$ASSET"
+          tag_ref="refs/tags/$TAG"
+          ref_rows="$(git ls-remote "https://github.com/$GH_REPO.git" "$tag_ref" "$tag_ref^{}")"
+          tag_commit="$(awk 'END {print $1}' <<< "$ref_rows")"
+          test "$tag_commit" = "$COMMIT"
+
+          if gh release view "$TAG" --json isDraft,body,assets > release.json; then
+            if jq -e '.isDraft and ((.body // "") | contains("<!-- greatbody-intel-dmg -->") | not)' release.json > /dev/null; then
+              echo "The existing draft release for $TAG needs its owner's review."
+              exit 1
+            fi
+            if ! jq -e --arg asset "$ASSET" '.assets[] | select(.name == $asset and .state == "uploaded" and .size > 0)' release.json > /dev/null; then
+              gh release upload "$TAG" "$ASSET" --clobber
+            fi
+            if jq -e '.isDraft' release.json > /dev/null; then
+              gh release edit "$TAG" --draft=false
+            fi
+          else
+            options=(--verify-tag --title "DeepSeek Harness ${TAG#dsh-v} · macOS Intel"
+              --notes $'<!-- greatbody-intel-dmg -->\n\n'"Intel x86_64 DMG built from $COMMIT. macOS may request approval for this unnotarized app.")
+            if [[ "${TAG#dsh-v}" == *-* ]]; then options+=(--prerelease); fi
+            gh release create "$TAG" "$ASSET" "${options[@]}"
+          fi
