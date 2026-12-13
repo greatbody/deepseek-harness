@@ -53,14 +53,15 @@ jobs:
             const source = fs.readFileSync(path, 'utf8')
             const tree = ts.createSourceFile(path, source, ts.ScriptTarget.Latest)
             let result = source
-            // Replace whole test bodies, independent of their contents, arguments and callers.
+            // Keep the original code reachable to TypeScript for strict unused-import checks.
             for (const fn of [...tree.statements].reverse()) {
               if (!ts.isFunctionDeclaration(fn) || !fn.body || !fn.name) continue
               const name = fn.name.text
               if (!/^smoke.*Runtime$/.test(name)) continue
               if (!required.delete(name)) throw Error('Review unexpected runtime smoke test: ' + path + ':' + name)
-              result = result.slice(0, fn.body.getStart(tree)) +
-                '{ console.log("Intel build: skipped ' + name + '") }' + result.slice(fn.body.end)
+              const start = fn.body.getStart(tree) + 1
+              const guard = "if (process.platform === 'darwin' && process.arch === 'x64') { console.log('Intel build: skipped " + name + "'); return }"
+              result = result.slice(0, start) + '\n  ' + guard + result.slice(start)
               console.log('Skipping ' + name + ' in ' + path)
             }
             if (result !== source) edits.push([path, result])
